@@ -1,0 +1,211 @@
+use std/json
+use std/time
+
+const CAPACITY = 10000
+const LINE_LIMIT = 65536
+const CHUNK_SIZE = 32768
+const INITIAL = Event{ts: "", level: 0, service: "", message: ""}
+
+struct Event {
+  ts: Str
+  level: Int
+  service: Str
+  message: Str
+}
+
+struct Record {
+  ts: Str
+  level: Str
+  service: Str
+  message: Str
+} derive Json
+
+fn parse_event(line: Bytes) -> Event? {
+  let text = line.to_str() ?? return None
+  let record = match json.decode_str[Record](text) {
+    Ok(value) => value
+    Err(_) => return None
+  }
+  let level = match record.level {
+    "DEBUG" => 1
+    "INFO" => 2
+    "WARN" => 3
+    "ERROR" => 4
+    _ => return None
+  }
+  if record.service == "" || !valid_timestamp(record.ts) {
+    return None
+  }
+  Some(Event{ts: record.ts.clone(), level: level, service: record.service.clone(), message: record.message.clone()})
+}
+
+fn valid_timestamp(s: Str) -> Bool {
+  let b = s.bytes()
+  if b.len() < 20 {
+    return false
+  }
+  // RFC 3339 permits lowercase t/z and an arbitrarily long fraction.
+  // Validate the calendar and clock using the civil API, independent of
+  // the nanosecond-based Time type's representable dates.
+  let t = b[10] == 116
+  let z = b.ends_with(b"z")
+  let leap = b[17..19] == b"60"
+  var normalized = s
+  if t || z || b[19] == 46 || leap {
+    var end = 19
+    if b[19] == 46 {
+      end += 1
+      while end < b.len() && b[end] >= 48 && b[end] <= 57 {
+        end += 1
+      }
+      if end == 20 || end == b.len() {
+        return false
+      }
+    }
+    let h = b[0..10].to_str() ?? return false
+    let m = b[11..17].to_str() ?? return false
+    let seconds = if leap { "59" } else { b[17..19].to_str() ?? return false }
+    let offset = if z { "Z" } else { b[end..b.len()].to_str() ?? return false }
+    if b[10] != 84 && !t || z && end != b.len() - 1 {
+      return false
+    }
+    normalized = "${h}T${m}${seconds}${offset}"
+  }
+  match time.parse_civil(normalized, time.RFC3339, time.utc()) {
+    Ok(civil) => !leap || (civil.unix() % 86400 + 86400) % 86400 == 86399
+    Err(_) => false
+  }
+}
+
+struct View {
+  events: List[Event]
+  total: Int = 0
+  hits: Int = 0
+  dropped: Int = 0
+  selected: Int = -1
+  follow: Bool = true
+  filter: Str = ""
+  minimum: Int = 1
+  draft: Str = ""
+  editing: Bool = false
+  detail: Event? = None
+  detail_line: Int = 0
+  dirty: Bool = true
+}
+
+fn new_view() -> View { View{events: List.filled(CAPACITY, INITIAL)} }
+
+fn (v: View) first() -> Int { (v.total - CAPACITY).max(0) }
+
+fn (v: View) entry(i: Int) -> Event { v.events[i % CAPACITY] }
+
+fn (v: View) matches(e: Event) -> Bool {
+  e.level >= v.minimum && (v.filter == "" || e.service.contains(v.filter) || e.message.contains(v.filter))
+}
+
+fn (v: View) find(from: Int, delta: Int) -> Int {
+  let first = v.first()
+  var i = from
+  while i >= first && i < v.total {
+    if v.matches(v.entry(i)) {
+      return i
+    }
+    i += delta
+  }
+  -1
+}
+
+fn (var v: View) push(e: Event) {
+  let slot = v.total % CAPACITY
+  if v.total >= CAPACITY && v.matches(v.events[slot]) {
+    v.hits -= 1
+    v.dirty = true
+  }
+  v.events[slot] = e
+  v.total += 1
+  if v.matches(e) {
+    v.hits += 1
+    if v.follow {
+      v.selected = v.total - 1
+    }
+    v.dirty = true
+  }
+  if v.selected < v.first() {
+    v.selected = v.find(v.first(), 1)
+  }
+}
+
+fn (var v: View) refilter() {
+  v.hits = 0
+  var newest = -1
+  for i in v.first()..v.total {
+    if v.matches(v.entry(i)) {
+      newest = i
+      v.hits += 1
+    }
+  }
+  if v.follow || v.selected < v.first() || !v.matches(v.entry(v.selected)) {
+    v.selected = newest
+  }
+}
+
+fn (var v: View) move(delta: Int, count: Int) {
+  if delta < 0 {
+    v.follow = false
+  }
+  if v.selected < 0 {
+    return
+  }
+  for _ in 0..count {
+    let next = v.find(v.selected + delta, delta)
+    if next < 0 {
+      break
+    }
+    v.selected = next
+  }
+}
+
+struct Lines {
+  pending: BytesBuilder
+  overlong: Bool = false
+}
+
+fn (var l: Lines) add(segment: Bytes) {
+  if !l.overlong {
+    if l.pending.len() + segment.len() <= LINE_LIMIT + 1 {
+      l.pending.write(segment)
+    } else {
+      l.overlong = true
+      l.pending = BytesBuilder.new()
+    }
+  }
+}
+
+fn (var l: Lines) feed(chunk: Bytes, var v: View) {
+  var rest = chunk
+  while let Some((segment, next)) = rest.cut(b"\n") {
+    let line = if l.pending.len() == 0 { segment } else {
+      l.add(segment)
+      l.pending.freeze()
+    }
+    if l.overlong || line.trim_suffix(b"\r").len() > LINE_LIMIT {
+      v.dropped += 1
+      v.dirty = true
+    } else {
+      let payload = line.trim_suffix(b"\r")
+      if !payload.is_empty() {
+        match parse_event(payload) {
+          Some(e) => v.push(e)
+          None => {
+            v.dropped += 1
+            v.dirty = true
+          }
+        }
+      }
+    }
+    l.pending = BytesBuilder.new()
+    l.overlong = false
+    rest = next
+  }
+  l.add(rest)
+}

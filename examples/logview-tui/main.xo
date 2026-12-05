@@ -1,0 +1,86 @@
+use c "console.h" link "console.c" as console uses stdio
+
+fn present(frame: Str) -> () ! Str uses stdio {
+  if console.console_write(frame) == 0 {
+    return Err("write console frame")
+  }
+  Ok(())
+}
+
+fn run(file: File, clock_source: Clock[clock]) -> () ! Str uses (stdio, fs.read, clock) {
+  present(ALT_ENTER)?
+  defer { present(ALT_EXIT).ignore_err("terminal disconnected") }
+  var lines = Lines{pending: BytesBuilder.new()}
+  var v = new_view()
+  var width = 0
+  var height = 0
+  var last_draw = clock_source.now()
+  var ready = false
+  while true {
+    let size = Int(console.console_size())
+    if size == 0 {
+      return Err("query console size")
+    }
+    let columns = size % 65536
+    let rows = size / 65536
+    if columns != width || rows != height {
+      width = columns
+      height = rows
+      present(ESC + "[2J")?
+      v.dirty = true
+    }
+    for _ in 0..64 {
+      let key = Int(console.console_key())
+      if key == -1 {
+        break
+      }
+      if !v.key(key, width, height) {
+        return Ok(())
+      }
+    }
+    let chunk = file.read(CHUNK_SIZE).map_err(fn(e) { "read log: ${e}" })?
+    if let Some(bytes) = chunk {
+      lines.feed(bytes, v)
+    } else {
+      ready = true
+    }
+    if v.dirty && ready && (chunk.is_none() || clock_source.since(last_draw).millis() >= 16) {
+      present(v.draw(width, height))?
+      v.dirty = false
+      last_draw = clock_source.now()
+    }
+    if chunk.is_none() {
+      console.console_wait()
+    }
+  }
+  Ok(())
+}
+
+fn session(file: File, os: Os) -> () ! Str uses (stdio, fs.read, clock) {
+  defer { file.close().ignore_err("read-only handle cleanup") }
+  if console.console_open() == 0 {
+    return Err("interactive terminal required")
+  }
+  defer console.console_close()
+  run(file, os.clock)
+}
+
+fn main(os: Os) {
+  let args = os.env.args()
+  if args.len() != 2 || args[0] != "--file" {
+    os.stdio.eprintln("usage: logview --file DATEIPFAD")
+    os.proc.exit(2)
+  }
+  let file = match os.fs.open(args[1]) {
+    Ok(f) => f
+    Err(e) => {
+      os.stdio.eprintln("open log: ${e}")
+      os.proc.exit(1)
+      return
+    }
+  }
+  if let Err(error) = session(file, os) {
+    os.stdio.eprintln(error)
+    os.proc.exit(1)
+  }
+}

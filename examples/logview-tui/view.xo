@@ -1,0 +1,258 @@
+const ESC = "\u{1b}"
+const ALT_ENTER = "\u{1b}[?1049h\u{1b}[?25l"
+const ALT_EXIT = "\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l"
+
+fn level_name(level: Int) -> Str {
+  match level {
+    1 => "DEBUG"
+    2 => "INFO"
+    3 => "WARN"
+    _ => "ERROR"
+  }
+}
+
+fn display_width(r: Int) -> Int {
+  if r >= 0x300 && r <= 0x36f || r == 0x200d || r >= 0xfe00 && r <= 0xfe0f {
+    0
+  } else if r >= 0x1100 && r <= 0x115f || r >= 0x2e80 && r <= 0xa4cf ||
+    r >= 0xac00 && r <= 0xd7a3 || r >= 0xf900 && r <= 0xfaff ||
+    r >= 0xff01 && r <= 0xff60 || r >= 0xffe0 && r <= 0xffe6 ||
+    r >= 0x1f300 && r <= 0x1faff || r >= 0x20000 && r <= 0x3fffd {
+    2
+  } else {
+    1
+  }
+}
+
+fn printable(r: Rune) -> Rune {
+  let n = Int(r)
+  if n < 32 {
+    Rune.try(n + 0x2400) ?? '?'
+  } else if n == 127 {
+    '␡'
+  } else if n >= 128 && n <= 159 || n >= 0x2028 && n <= 0x202e ||
+    n >= 0x2066 && n <= 0x2069 || n == 0x061c || n == 0x200e || n == 0x200f {
+    '�'
+  } else {
+    r
+  }
+}
+
+fn clip(text: Str, width: Int) -> Str {
+  let bytes = text.bytes()
+  var pos = 0
+  var cells = 0
+  var result = BytesBuilder.with_capacity(width)
+  while pos < bytes.len() {
+    let (r, size) = bytes.decode_rune(pos)
+    let safe = printable(r)
+    let w = display_width(Int(safe))
+    if cells + w > width {
+      break
+    }
+    cells += w
+    result.write_rune(safe)
+    pos += size
+  }
+  result.freeze().to_str_lossy()
+}
+
+fn wrap(text: Str, width: Int, skip: Int, limit: Int) -> (List[Str], Bool) {
+  let bytes = text.bytes()
+  var lines: List[Str] = []
+  var number = 0
+  var pos = 0
+  var cells = 0
+  var row = BytesBuilder.with_capacity(width)
+  while pos < bytes.len() {
+    let (r, size) = bytes.decode_rune(pos)
+    let safe = printable(r)
+    let w = display_width(Int(safe))
+    if r == '\n' || cells + w > width {
+      if number >= skip {
+        lines.push(row.freeze().to_str_lossy())
+        if lines.len() == limit {
+          return (lines, true)
+        }
+      }
+      number += 1
+      row = BytesBuilder.with_capacity(width)
+      cells = 0
+    }
+    if r != '\n' {
+      if number >= skip {
+        row.write_rune(safe)
+      }
+      cells += w
+    }
+    pos += size
+  }
+  if number >= skip {
+    lines.push(row.freeze().to_str_lossy())
+  }
+  (lines, false)
+}
+
+fn (v: View) visible(rows: Int) -> List[Int] {
+  var indexes: List[Int] = []
+  if v.selected < 0 {
+    return indexes
+  }
+  var first = v.selected
+  let before = if v.follow { rows - 1 } else { rows / 2 }
+  for _ in 0..before {
+    let i = v.find(first - 1, -1)
+    if i < 0 {
+      break
+    }
+    first = i
+  }
+  var i = first
+  while i >= 0 && indexes.len() < rows {
+    indexes.push(i)
+    i = v.find(i + 1, 1)
+  }
+  while indexes.len() < rows {
+    first = v.find(first - 1, -1)
+    if first < 0 {
+      break
+    }
+    indexes.insert(0, first)
+  }
+  indexes
+}
+
+fn event_text(e: Event) -> Str {
+  "${e.ts} ${level_name(e.level)} ${e.service}"
+}
+
+fn (v: View) draw(width: Int, height: Int) -> Str {
+  let inner = (width - 1).max(8)
+  let rows = (height - 3).max(1)
+  var frame: List[Str] = ["logview   / Filter   1–4 Level   End Follow   q Quit"]
+  match v.detail {
+    Some(e) => {
+      frame.push(clip("Detail   ${event_text(e)}", inner))
+      let (lines, more) = wrap(e.message, inner, v.detail_line, rows - 1)
+      for line in lines {
+        frame.push(line)
+      }
+      if more {
+        frame[0] = "logview   ↑ ↓ PageUp PageDown Scroll detail   Esc Close   q Quit"
+      }
+    }
+    None => {
+      for i in v.visible(rows) {
+        let e = v.entry(i)
+        let mark = if i == v.selected { "> " } else { "  " }
+        frame.push(clip("${mark}${event_text(e)} ${e.message}", inner))
+      }
+    }
+  }
+  while frame.len() < rows + 1 {
+    frame.push("")
+  }
+  let filter = if v.editing { "/ " + v.draft } else { "Filter: " + v.filter }
+  frame.push(clip(filter, inner))
+  let follow = if v.follow { "ON" } else { "OFF" }
+  frame.push(clip("Follow: ${follow}   Hits: ${v.hits}   Dropped: ${v.dropped}   Level: ${level_name(v.minimum)}", inner))
+  ESC + "[H" + frame.join(ESC + "[K\r\n") + ESC + "[K"
+}
+
+const KEY_UP = -2
+const KEY_DOWN = -3
+const KEY_PGUP = -4
+const KEY_PGDN = -5
+const KEY_END = -6
+const KEY_LEFT = -7
+const KEY_RIGHT = -8
+const KEY_HOME = -9
+const KEY_DELETE = -10
+
+fn last_rune_start(s: Str, end: Int) -> Int {
+  let b = s.bytes()
+  var at = (end - 1).max(0)
+  while at > 0 && b[at] >= 128 && b[at] <= 191 {
+    at -= 1
+  }
+  at
+}
+
+fn (var v: View) key(key: Int, width: Int, height: Int) -> Bool {
+  let rows = (height - 3).max(1)
+  if key == 3 || !v.editing && key == 113 {
+    return false
+  }
+  if v.editing {
+    v.dirty = true
+    match key {
+      13 | 10 => {
+        v.filter = v.draft
+        v.editing = false
+        v.refilter()
+      }
+      27 => { v.editing = false }
+      8 | 127 => {
+        let end = last_rune_start(v.draft, v.draft.len())
+        v.draft = v.draft.bytes()[0..end].to_str_lossy()
+      }
+      _ => {
+        if key >= 32 && (key < 127 || key > 159) && v.draft.len() < 65536 {
+          if let Some(r) = Rune.try(key) {
+            v.draft += "${r}"
+          }
+        }
+      }
+    }
+    return true
+  }
+  if let Some(e) = v.detail {
+    let delta = match key {
+      KEY_UP => -1
+      KEY_DOWN => 1
+      KEY_PGUP => -rows + 1
+      KEY_PGDN => rows - 1
+      _ => 0
+    }
+    if key == 27 {
+      v.detail = None
+    } else if delta != 0 {
+      let (_, more) = wrap(e.message, (width - 1).max(8), v.detail_line, rows - 1)
+      if delta < 0 || more {
+        v.detail_line = (v.detail_line + delta).max(0)
+      }
+    } else {
+      return true
+    }
+    v.dirty = true
+    return true
+  }
+
+  match key {
+    KEY_UP => v.move(-1, 1)
+    KEY_DOWN => v.move(1, 1)
+    KEY_PGUP => v.move(-1, rows)
+    KEY_PGDN => v.move(1, rows)
+    KEY_END => {
+      v.follow = true
+      v.selected = v.find(v.total - 1, -1)
+    }
+    47 => {
+      v.editing = true
+      v.draft = ""
+    }
+    49 | 50 | 51 | 52 => {
+      v.minimum = key - 48
+      v.refilter()
+    }
+    10 | 13 => {
+      if v.selected >= 0 {
+        v.detail = Some(v.entry(v.selected))
+        v.detail_line = 0
+      }
+    }
+    _ => return true
+  }
+  v.dirty = true
+  true
+}

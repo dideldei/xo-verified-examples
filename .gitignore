@@ -5,3 +5,5 @@
 *.sqlite-wal
 *.sqlite-shm
 acceptance-local.json
+.toolchain/
+acceptance-local/

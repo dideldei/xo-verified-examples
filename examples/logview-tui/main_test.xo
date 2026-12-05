@@ -1,0 +1,65 @@
+const SAMPLE = b"{\"ts\":\"2025-01-02T03:04:05Z\",\"level\":\"INFO\",\"service\":\"svc\",\"message\":\"hello\"}"
+
+test "line validation" {
+  expect(parse_event(SAMPLE).is_some())
+  expect(parse_event(b"{\"ts\":\"2025-01-02T03:04:05Z\",\"level\":\"INFO\",\"service\":\"svc\"}").is_none())
+  expect(parse_event(b"{\"ts\":\"2025-01-02T03:04:05Z\",\"level\":\"INFO\",\"service\":\"svc\",\"message\":null}").is_none())
+  expect(parse_event(b"{\"ts\":\"2025-01-02T03:04:05Z\",\"level\":\"INFO\",\"service\":\"svc\",\"message\":\"\xff\"}").is_none())
+  expect(valid_timestamp("2500-01-02t03:04:05.123456789012+02:00"))
+  expect(valid_timestamp("2024-02-29T13:59:59Z"))
+  expect(!valid_timestamp("2025-02-29T13:59:59Z"))
+  expect(!valid_timestamp("2024-02-29T13:59:59+24:00"))
+  expect(!valid_timestamp("2026-01-02T03:04:60Z"))
+  expect(valid_timestamp("2016-12-31T23:59:60Z"))
+  expect(valid_timestamp("2017-01-01T00:59:60+01:00"))
+}
+
+test "partial lines, CRLF, and overlong recovery" {
+  var lines = Lines{pending: BytesBuilder.new()}
+  var view = new_view()
+  lines.feed(SAMPLE, view)
+  expect(view.hits == 0)
+  lines.feed(b"\r\n\n{bad}\n", view)
+  expect(view.hits == 1)
+  expect(view.dropped == 1)
+
+  var prefix = BytesBuilder.with_capacity(LINE_LIMIT + 2)
+  prefix.write(SAMPLE)
+  for _ in SAMPLE.len()..LINE_LIMIT {
+    prefix.write_byte(32)
+  }
+  lines.feed(prefix.freeze(), view)
+  lines.feed(b"\r\n", view)
+  expect(view.hits == 2)
+  for _ in 0..3 {
+    var long = BytesBuilder.with_capacity(CHUNK_SIZE)
+    for _ in 0..CHUNK_SIZE {
+      long.write_byte(32)
+    }
+    lines.feed(long.freeze(), view)
+  }
+  expect(lines.overlong && lines.pending.len() == 0)
+  lines.feed(b"\n", view)
+  lines.feed(SAMPLE, view)
+  lines.feed(b"\n", view)
+  expect(view.hits == 3 && view.dropped == 2)
+}
+
+test "pausing preserves identity until first hit is evicted" {
+  var view = new_view()
+  let e = Event{ts: "2025-01-02T03:04:05Z", level: 2, service: "s", message: "x"}
+  for _ in 0..CAPACITY {
+    view.push(e)
+  }
+  view.move(-1, CAPACITY)
+  expect(view.selected == 0 && !view.follow)
+  view.push(e)
+  expect(view.selected == 1 && view.hits == CAPACITY)
+  expect(view.key(KEY_END, 80, 24))
+  expect(view.selected == CAPACITY && view.follow)
+}
+
+test "terminal controls become visible text" {
+  expect(clip("Ä中😀\u{1b}[2J", 12) == "Ä中😀␛[2J")
+  expect(clip("a😀界", 3) == "a😀")
+}
