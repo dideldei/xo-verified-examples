@@ -1,0 +1,174 @@
+use std/http
+use std/json
+
+const BODY_LIMIT = 8388608
+const LINE_LIMIT = 65536
+const READ_SIZE = 16384
+
+struct Record {
+  service: Str
+  duration_ms: Int
+} derive Json
+
+struct ServiceSummary {
+  service: Str
+  count: Int
+  sum_ms: Int
+  max_ms: Int
+} derive Json
+
+struct Summary {
+  count: Int
+  services: List[ServiceSummary]
+} derive Json
+
+struct ErrorBody {
+  error: Str
+} derive Json
+
+struct LineErrorBody {
+  error: Str
+  line: Int
+} derive Json
+
+enum SummaryError {
+  InvalidRecord(line: Int)
+  LimitExceeded
+  ReadFailed
+}
+
+fn read_record(bytes: Bytes, line: Int, var services: Map[Str, ServiceSummary]) -> Int ! SummaryError {
+  if bytes.is_empty() {
+    return Ok(0)
+  }
+  let text = match bytes.to_str() {
+    Some(text) => text
+    None => return Err(SummaryError.InvalidRecord(line))
+  }
+  let record = match json.decode_str[Record](text) {
+    Ok(record) => record
+    Err(_) => return Err(SummaryError.InvalidRecord(line))
+  }
+  if record.service.is_empty() || record.duration_ms < 0 || record.duration_ms > 86400000 {
+    return Err(SummaryError.InvalidRecord(line))
+  }
+
+  match services.get(record.service) {
+    Some(previous) => {
+      services.put(previous.service, ServiceSummary{
+        service: previous.service,
+        count: previous.count + 1,
+        sum_ms: previous.sum_ms + record.duration_ms,
+        max_ms: previous.max_ms.max(record.duration_ms),
+      })
+    }
+    None => {
+      let service = record.service.clone()
+      services.put(service, ServiceSummary{
+        service: service,
+        count: 1,
+        sum_ms: record.duration_ms,
+        max_ms: record.duration_ms,
+      })
+    }
+  }
+  Ok(1)
+}
+
+fn summarize(body: http.BodyReader) -> Summary ! SummaryError {
+  var services: Map[Str, ServiceSummary] = {}
+  var pending = BytesBuilder.new()
+  var line = 1
+  var count = 0
+  var remaining = BODY_LIMIT
+  while true {
+    let chunk = match body.read(READ_SIZE.min(remaining + 1)) {
+      Ok(Some(bytes)) => bytes
+      Ok(None) => break
+      Err(_) => return Err(SummaryError.ReadFailed)
+    }
+    let usable = chunk.len().min(remaining)
+    remaining -= usable
+    var rest = chunk[0..usable]
+    while let Some((segment, next)) = rest.cut(b"\n") {
+      let bytes = if pending.len() == 0 {
+        segment
+      } else {
+        pending.write(segment)
+        let bytes = pending.freeze()
+        pending = BytesBuilder.new()
+        bytes
+      }
+      let record = bytes.trim_suffix(b"\r")
+      if record.len() > LINE_LIMIT {
+        return Err(SummaryError.LimitExceeded)
+      }
+      count += read_record(record, line, services)?
+      line += 1
+      rest = next
+    }
+
+    if !rest.is_empty() {
+      let size = pending.len() + rest.len()
+      // A CR immediately before LF belongs to the line ending.
+      if size > LINE_LIMIT + 1 || (size == LINE_LIMIT + 1 && !rest.ends_with(b"\r")) {
+        return Err(SummaryError.LimitExceeded)
+      }
+      pending.write(rest)
+    }
+    if usable < chunk.len() {
+      return Err(SummaryError.LimitExceeded)
+    }
+  }
+  if pending.len() > LINE_LIMIT {
+    return Err(SummaryError.LimitExceeded)
+  }
+  count += read_record(pending.freeze(), line, services)?
+
+  var ordered = services.values()
+  ordered.sort_in_place_by(fn(entry: ServiceSummary) { entry.service })
+  Ok(Summary{count: count, services: ordered})
+}
+
+fn try_acquire(slots: Mutex[Int]) -> Bool uses sync {
+  slots.with(fn(var active: Int) {
+    if active == 4 {
+      return false
+    }
+    active += 1
+    true
+  })
+}
+
+fn summary_handler(body: http.BodyReader, slots: Mutex[Int]) -> http.Response uses sync {
+  if !try_acquire(slots) {
+    return http.json(503, ErrorBody{error: "busy"}).with_header("Connection", "close")
+  }
+  defer slots.with(fn(var active: Int) { active -= 1 })
+
+  match summarize(body) {
+    Ok(summary) => http.json(200, summary)
+    Err(SummaryError.InvalidRecord(line)) =>
+      http.json(400, LineErrorBody{error: "invalid_record", line: line}).with_header("Connection", "close")
+    Err(SummaryError.LimitExceeded) =>
+      http.json(413, ErrorBody{error: "limit_exceeded"}).with_header("Connection", "close")
+    Err(SummaryError.ReadFailed) =>
+      http.json(400, ErrorBody{error: "read_failed"}).with_header("Connection", "close")
+  }
+}
+
+fn main(os: Os) {
+  let args = os.env.args()
+  if args.len() != 2 || args[0] != "--listen" {
+    os.stdio.eprintln("usage: ndjson-summary --listen HOST:PORT")
+    os.proc.exit(2)
+  }
+  let listener = os.net.listen(args[1]).or_fault("listen")
+  let slots = Mutex[Int].new(0)
+  var router = http.router()
+  router.handle("GET /healthz", fn(_req: http.Request) { http.text(200, "ok") })
+  router.handle_stream("POST /v1/summary", fn(_req: http.Request, body: http.BodyReader) uses sync {
+    summary_handler(body, slots)
+  })
+  http.server(listener, router).serve().or_fault("serve")
+}

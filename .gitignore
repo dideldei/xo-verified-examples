@@ -1,0 +1,7 @@
+.xo-cache/
+.xo/
+*.exe
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+acceptance-local.json

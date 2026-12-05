@@ -1,0 +1,289 @@
+use std/http
+use std/json
+use std/sql
+use std/sqlite
+use std/url
+
+const BODY_LIMIT = 1048576
+const LINE_LIMIT = 16384
+
+struct Event {
+  service: Str
+  duration_ms: Int
+} derive Json
+
+struct Batch {
+  raw: Bytes
+  events: List[Event]
+}
+
+struct Imported {
+  batch_id: Int
+  count: Int
+} derive Json
+
+struct Service {
+  service: Str
+  count: Int
+  sum_ms: Int
+  max_ms: Int
+} derive Json, SqlRow
+
+struct Summary {
+  snapshot: Int
+  services: List[Service]
+  next_after: Str?
+} derive Json
+
+struct Failure {
+  error: Str
+} derive Json
+
+struct RecordFailure {
+  error: Str
+  line: Int
+} derive Json
+
+enum InputError {
+  Record(line: Int)
+  TooLarge
+  Empty
+  Interrupted
+}
+
+enum Stored {
+  Created(result: Imported)
+  Replayed(result: Imported)
+  Conflict
+}
+
+struct Page {
+  limit: Int
+  snapshot: Int?
+  after: Str
+}
+
+fn valid_key(key: Str) -> Bool {
+  if key.is_empty() || key.len() > 64 {
+    return false
+  }
+  let bytes = key.bytes()
+  for i in 0..bytes.len() {
+    let c = Int(bytes[i])
+    if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 46 || c == 95 || c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_event(bytes: Bytes) -> Event? {
+  let text = bytes.to_str()?
+  let event = match json.decode_str[Event](text) {
+    Ok(value) => value
+    Err(_) => return None
+  }
+  if event.service.is_empty() || event.service.len() > 128 || event.duration_ms < 0 || event.duration_ms > 86400000 {
+    return None
+  }
+  Some(event)
+}
+
+fn read_batch(body: http.BodyReader) -> Batch ! InputError {
+  var raw = BytesBuilder.new()
+  var pending = BytesBuilder.new()
+  var events: List[Event] = []
+  var line = 1
+  while true {
+    let available = BODY_LIMIT - raw.len()
+    let chunk = match body.read(16384.min(available + 1)) {
+      Ok(Some(bytes)) => bytes
+      Ok(None) => break
+      Err(_) => return Err(InputError.Interrupted)
+    }
+    let usable = chunk.len().min(available)
+    let accepted = chunk[0..usable]
+    raw.write(accepted)
+    var rest = accepted
+    while let Some((segment, next)) = rest.cut(b"\n") {
+      pending.write(segment)
+      let record = pending.freeze().trim_suffix(b"\r")
+      pending = BytesBuilder.new()
+      if record.len() > LINE_LIMIT || (!record.is_empty() && events.len() == 1000) {
+        return Err(InputError.TooLarge)
+      }
+      if !record.is_empty() {
+        let event = parse_event(record).or_err(InputError.Record(line))?
+        events.push(event)
+      }
+      line += 1
+      rest = next
+    }
+    if !rest.is_empty() {
+      let size = pending.len() + rest.len()
+      // Only a CR immediately before LF belongs to the line ending.
+      if size > LINE_LIMIT + 1 || (size == LINE_LIMIT + 1 && !rest.ends_with(b"\r")) {
+        return Err(InputError.TooLarge)
+      }
+      pending.write(rest)
+    }
+    if usable < chunk.len() {
+      return Err(InputError.TooLarge)
+    }
+  }
+  if pending.len() > LINE_LIMIT || (pending.len() > 0 && events.len() == 1000) {
+    return Err(InputError.TooLarge)
+  }
+  if pending.len() > 0 {
+    let event = parse_event(pending.freeze()).or_err(InputError.Record(line))?
+    events.push(event)
+  }
+  if events.is_empty() {
+    return Err(InputError.Empty)
+  }
+  Ok(Batch{raw: raw.freeze(), events: events})
+}
+
+fn save(db: sql.Db[fs], key: Str, batch: Batch) -> Stored ! sql.SqlErr uses (net.dial, fs) {
+  let tx = db.begin()?
+  defer { let _ = tx.rollback().ignore_err("cleanup after early exit or completed commit") }
+  match tx.query_one("SELECT id, body, count FROM batches WHERE request_key = ?1", [sql.str(key)]) {
+    Ok(row) => {
+      if row.bytes("body")? != batch.raw {
+        return Ok(Stored.Conflict)
+      }
+      return Ok(Stored.Replayed(Imported{batch_id: row.int("id")?, count: row.int("count")?}))
+    }
+    Err(sql.SqlErr.NoRows) => {}
+    Err(e) => return Err(e)
+  }
+  let count = batch.events.len()
+  let inserted = tx.exec("INSERT INTO batches(request_key, body, count) VALUES (?1, ?2, ?3)", [sql.str(key), sql.SqlValue.Blob(batch.raw), sql.int(count)])?
+  let id = inserted.last_insert_id
+  let insert_event = tx.prepare("INSERT INTO events(batch_id, service, duration_ms) VALUES (?1, ?2, ?3)")?
+  for event in batch.events {
+    let _ = insert_event.exec([sql.int(id), sql.str(event.service), sql.int(event.duration_ms)])?
+  }
+  tx.commit()?
+  Ok(Stored.Created(Imported{batch_id: id, count: count}))
+}
+
+fn problem(status: Int, code: Str) -> http.Response {
+  http.json(status, Failure{error: code})
+}
+
+fn import_batch(db: sql.Db[fs], req: http.Request, body: http.BodyReader) -> http.Response uses (net.dial, fs) {
+  let keys = req.header_values("Idempotency-Key")
+  if keys.len() != 1 || !valid_key(keys[0]) {
+    return problem(400, "invalid_key").with_header("Connection", "close")
+  }
+  let batch = match read_batch(body) {
+    Ok(batch) => batch
+    Err(InputError.Record(line)) => return http.json(400, RecordFailure{error: "invalid_record", line: line}).with_header("Connection", "close")
+    Err(InputError.TooLarge) => return problem(413, "limit_exceeded").with_header("Connection", "close")
+    Err(InputError.Empty) => return problem(400, "empty_batch")
+    Err(InputError.Interrupted) => return problem(400, "read_failed").with_header("Connection", "close")
+  }
+  match save(db, keys[0], batch) {
+    Ok(Stored.Created(result)) => http.json(201, result)
+    Ok(Stored.Replayed(result)) => http.json(200, result)
+    Ok(Stored.Conflict) => problem(409, "idempotency_conflict")
+    Err(_) => problem(500, "storage_error")
+  }
+}
+
+fn decimal(text: Str) -> Int? {
+  if text.is_empty() {
+    return None
+  }
+  let bytes = text.bytes()
+  for i in 0..bytes.len() {
+    let c = Int(bytes[i])
+    if c < 48 || c > 57 {
+      return None
+    }
+  }
+  Int.parse(text)
+}
+
+fn parse_page(req: http.Request) -> Page? {
+  let query = match url.parse_query(req.raw_query()) {
+    Ok(values) => values
+    Err(_) => return None
+  }
+  let limits = query.all("limit")
+  let snapshots = query.all("snapshot")
+  if limits.len() > 1 || snapshots.len() > 1 {
+    return None
+  }
+  let limit = if limits.is_empty() { 100 } else { decimal(limits[0])? }
+  if limit < 1 || limit > 100 {
+    return None
+  }
+  let snapshot = if snapshots.is_empty() { None } else { Some(decimal(snapshots[0])?) }
+  Some(Page{limit: limit, snapshot: snapshot, after: query.get("after") ?? ""})
+}
+
+fn summarize(db: sql.Db[fs], page: Page) -> Summary? ! sql.SqlErr uses (net.dial, fs) {
+  let head = db.query_one("SELECT coalesce(max(id), 0) AS head FROM batches")?
+  let highest = head.int("head")?
+  let snapshot = page.snapshot ?? highest
+  if snapshot > highest {
+    return Ok(None)
+  }
+  // Existing batches are immutable, so the bound also holds across concurrent commits.
+  let rows = db.query_as[Service](
+    "SELECT service, count(*) AS count, sum(duration_ms) AS sum_ms, max(duration_ms) AS max_ms FROM events WHERE batch_id <= ?1 AND service COLLATE BINARY > ?2 GROUP BY service COLLATE BINARY ORDER BY service COLLATE BINARY LIMIT ?3",
+    [sql.int(snapshot), sql.str(page.after), sql.int(page.limit + 1)],
+  )?
+  let more = rows.len() > page.limit
+  let cursor = if more { Some(rows[page.limit - 1].service) } else { None }
+  let services = if more { rows[0..page.limit] } else { rows }
+  Ok(Some(Summary{snapshot: snapshot, services: services, next_after: cursor}))
+}
+
+fn read_summary(db: sql.Db[fs], req: http.Request) -> http.Response uses (net.dial, fs) {
+  let page = match parse_page(req) {
+    Some(page) => page
+    None => return problem(400, "invalid_query")
+  }
+  match summarize(db, page) {
+    Ok(Some(result)) => http.json(200, result)
+    Ok(None) => problem(400, "invalid_query")
+    Err(_) => problem(500, "storage_error")
+  }
+}
+
+fn initialize(os: Os, path: Str) -> sql.Db[fs] ! sql.SqlErr {
+  // A failed std/sql commit can leave an open driver transaction.
+  // An idle limit of zero discards such connections instead of reusing them.
+  let filename = "file:" + url.path_escape(path.replace("\\", "/"))
+  let dsn = filename + "?_busy_timeout=5000&_journal_mode=WAL&_synchronous=FULL&_txlock=immediate&_foreign_keys=on"
+  let db = sql.open_driver(os.net, sqlite.driver(os.fs), dsn, max_open: 1, max_idle: 0)?
+  let _ = db.exec("CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, body BLOB NOT NULL, count INTEGER NOT NULL)")?
+  let _ = db.exec("CREATE TABLE IF NOT EXISTS events (batch_id INTEGER NOT NULL REFERENCES batches(id), service TEXT COLLATE BINARY NOT NULL, duration_ms INTEGER NOT NULL)")?
+  let _ = db.exec("CREATE INDEX IF NOT EXISTS events_by_service ON events(service, batch_id, duration_ms)")?
+  let journal = db.query_one("PRAGMA journal_mode")?.str("journal_mode")?
+  let synchronous = db.query_one("PRAGMA synchronous")?.int("synchronous")?
+  os.stdio.eprintln("SQLite ${sqlite.version()} journal_mode=${journal} synchronous=${synchronous}")
+  Ok(db)
+}
+
+fn main(os: Os) {
+  let args = os.env.args()
+  if args.len() != 4 || args[0] != "--listen" || args[2] != "--db" || args[3].is_empty() {
+    os.stdio.eprintln("usage: service --listen HOST:PORT --db DATEIPFAD")
+    os.proc.exit(2)
+  }
+  let db = initialize(os, args[3]).or_fault("open database")
+  let listener = os.net.listen(args[1]).or_fault("listen")
+  var router = http.router()
+  router.handle("GET /healthz", fn(_req: http.Request) { http.text(200, "ok") })
+  router.handle_stream("POST /v1/batches", fn(req: http.Request, body: http.BodyReader) uses net.dial, fs {
+    import_batch(db, req, body)
+  })
+  router.handle("GET /v1/summary", fn(req: http.Request) uses net.dial, fs {
+    read_summary(db, req)
+  })
+  http.server(listener, router).serve().or_fault("serve")
+}
